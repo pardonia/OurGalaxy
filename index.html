@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Spiral Galaxy</title>
+<style>
+  *{ margin:0; padding:0; box-sizing:border-box; }
+  html,body{ height:100%; background:#000; overflow:hidden; cursor:none; }
+  canvas{ position:fixed; inset:0; display:block; }
+  .cursor-dot{
+    position:fixed; width:5px; height:5px; border-radius:50%;
+    background:#fff; pointer-events:none; z-index:5; mix-blend-mode:screen;
+    box-shadow:0 0 14px 4px #ffffffcc;
+    transform:translate(-50%,-50%);
+  }
+  .hint{
+    position:fixed; bottom:22px; left:50%; transform:translateX(-50%);
+    color:#8a90a688; font:11px/1.4 system-ui, sans-serif; letter-spacing:.08em;
+    text-transform:uppercase; z-index:2; pointer-events:none;
+  }
+</style>
+</head>
+<body>
+<canvas id="field"></canvas>
+<div class="cursor-dot" id="dot"></div>
+<div class="hint">move to trail stars · click to zoom in</div>
+
+<script>
+(function(){
+  const canvas = document.getElementById('field');
+  const ctx = canvas.getContext('2d');
+  const dot = document.getElementById('dot');
+  let W, H, DPR, cx, cy;
+
+  // ================= realistic star sprites: smooth spectral-color ramp =================
+  // interpolated across real-ish stellar colors: red giants -> orange/gold -> yellow-white
+  // -> white -> pale blue -> vivid blue giants. More buckets = smoother color variety.
+  const RAMP_STOPS = [
+    { p:0.00, hue:10,  sat:72, light:52 },
+    { p:0.14, hue:24,  sat:78, light:62 },
+    { p:0.28, hue:36,  sat:70, light:70 },
+    { p:0.42, hue:46,  sat:48, light:80 },
+    { p:0.55, hue:0,   sat:0,  light:95 },
+    { p:0.68, hue:190, sat:14, light:92 },
+    { p:0.82, hue:207, sat:32, light:92 },
+    { p:0.92, hue:218, sat:52, light:90 },
+    { p:1.00, hue:230, sat:68, light:88 }
+  ];
+  function lerp(a,b,t){ return a+(b-a)*t; }
+  function ramp(t){
+    for(let i=0;i<RAMP_STOPS.length-1;i++){
+      const a = RAMP_STOPS[i], b = RAMP_STOPS[i+1];
+      if(t >= a.p && t <= b.p){
+        const local = (t-a.p)/(b.p-a.p || 1);
+        return { hue: lerp(a.hue,b.hue,local), sat: lerp(a.sat,b.sat,local), light: lerp(a.light,b.light,local) };
+      }
+    }
+    return RAMP_STOPS[RAMP_STOPS.length-1];
+  }
+  const BUCKETS = 28;
+  const SPECTRA = [];
+  for(let i=0;i<BUCKETS;i++) SPECTRA.push(ramp(i/(BUCKETS-1)));
+
+  const SPRITE = 30;
+  const starSheet = document.createElement('canvas');
+  starSheet.width = SPRITE * BUCKETS; starSheet.height = SPRITE;
+  (function buildSheet(){
+    const sctx = starSheet.getContext('2d');
+    SPECTRA.forEach((c, i)=>{
+      const ox = i*SPRITE + SPRITE/2, oy = SPRITE/2, r = SPRITE/2;
+      const g = sctx.createRadialGradient(ox,oy,0, ox,oy,r);
+      g.addColorStop(0,    `hsla(${c.hue},${Math.max(0,c.sat-30)}%,99%,1)`);
+      g.addColorStop(0.18, `hsla(${c.hue},${c.sat}%,${c.light}%,0.9)`);
+      g.addColorStop(0.5,  `hsla(${c.hue},${c.sat}%,${c.light}%,0.28)`);
+      g.addColorStop(1,    `hsla(${c.hue},${c.sat}%,${c.light}%,0)`);
+      sctx.fillStyle = g;
+      sctx.beginPath(); sctx.arc(ox,oy,r,0,Math.PI*2); sctx.fill();
+    });
+  })();
+  function pickSpectrum(coreFrac){
+    // near the nucleus: old, warm population (low index). out in the arms: young,
+    // hot population (high index) — same logic real spiral galaxies follow.
+    const blueBias = 1 - coreFrac;
+    const exp = 1.7 - blueBias*1.25;
+    let idx = Math.floor(Math.pow(Math.random(), exp) * BUCKETS);
+    // small chance of an outlier color for variety (a stray hot star near the core, etc.)
+    if(Math.random() < 0.05) idx = Math.floor(Math.random()*BUCKETS);
+    return Math.min(BUCKETS-1, idx);
+  }
+  // most of the band stars: mostly white/silver, only a little natural drift either way
+  function pickWhiteish(){
+    const center = BUCKETS*0.56;
+    let idx = Math.round(center + (Math.random()+Math.random()-1) * BUCKETS*0.12);
+    if(Math.random() < 0.06) idx = Math.floor(Math.random()*BUCKETS);
+    return Math.max(0, Math.min(BUCKETS-1, idx));
+  }
+  function drawSpriteStar(g, x, y, r, spec, alpha){
+    if(alpha <= 0.003) return;
+    g.globalAlpha = alpha;
+    g.drawImage(starSheet, spec*SPRITE, 0, SPRITE, SPRITE, x-r, y-r, r*2, r*2);
+    g.globalAlpha = 1;
+  }
+  function drawSparkle(g, x, y, size, spec, alpha){
+    const c = SPECTRA[spec];
+    const len = size * 6.5;
+    const col = `hsla(${c.hue},${c.sat}%,${Math.min(99,c.light+8)}%,`;
+    const gh = g.createLinearGradient(x-len, y, x+len, y);
+    gh.addColorStop(0, col+'0)'); gh.addColorStop(0.5, col+alpha+')'); gh.addColorStop(1, col+'0)');
+    g.strokeStyle = gh; g.lineWidth = Math.max(0.4, size*0.32);
+    g.beginPath(); g.moveTo(x-len,y); g.lineTo(x+len,y); g.stroke();
+    const gv = g.createLinearGradient(x, y-len, x, y+len);
+    gv.addColorStop(0, col+'0)'); gv.addColorStop(0.5, col+alpha+')'); gv.addColorStop(1, col+'0)');
+    g.strokeStyle = gv;
+    g.beginPath(); g.moveTo(x,y-len); g.lineTo(x,y+len); g.stroke();
+  }
+
+  // ================= galaxy data (generated once per resize, not per frame) =================
+  let stars = [], core = [], bar = [], dustLanes = [];
+  const TILT = 0.34;
+  const PLANE_ROT = -0.22;
+  let galaxyMaxR = 0;
+
+  function generateBandTier(count, sizeMin, sizeMax, jitterMul, maxR, minR){
+    const out = [];
+    const turns = 1.08; // sweeps past a full half-circle+ so the two arms fully overlap, no gaps
+    const thetaMax = turns * Math.PI * 2;
+    for(let arm=0; arm<2; arm++){
+      const armOffset = arm * Math.PI;
+      for(let i=0;i<count;i++){
+        const u = Math.random();
+        const uu = Math.pow(u, 1.35); // denser near the bar attachment, thinning outward
+        const theta = uu * thetaMax;
+        const radius = minR + (maxR - minR) * uu;
+        const bandWidth = (16 + radius*0.16) * jitterMul;
+        const jitter = (Math.random() + Math.random() - 1) * bandWidth;
+        const radiusFrac = uu;
+        const angleNoise = (Math.random() + Math.random() - 1) * (0.22 + radiusFrac*0.55);
+        const angle = theta + armOffset + PLANE_ROT + angleNoise;
+        const z = Math.random();
+        const coreFrac = 1 - radiusFrac;
+        const spec = pickSpectrum(coreFrac);
+        const finalRadius = radius + jitter*0.4;
+        const P = project(angle, finalRadius);
+        out.push({
+          angle, radius: finalRadius, z, spec, _px:P.x, _py:P.y,
+          size: (sizeMin + (sizeMax-sizeMin) * Math.pow(Math.random(), 2.3)) * (0.7 + z*0.6),
+          sparkle: Math.random() < 0.75 && spec >= BUCKETS*0.5
+        });
+      }
+    }
+    return out;
+  }
+
+  // the Milky Way is a *barred* spiral — an elongated, dense cluster of old,
+  // warm stars through the nucleus — sampled as a genuine 2D elliptical
+  // scatter (not points along a line with jitter), so there's no underlying
+  // axis for the eye to lock onto; it reads as a loose cluster of stars.
+  function generateBar(count, barLen, barWidth){
+    const out = [];
+    const semiMajor = barLen * 1.05;
+    const semiMinor = barLen * 0.4;
+    for(let i=0;i<count;i++){
+      const ang = Math.random()*Math.PI*2;
+      const r = Math.pow(Math.random(), 1.7); // concentrated toward center, soft falloff outward
+      const ex = Math.cos(ang) * r * semiMajor;
+      const ey = Math.sin(ang) * r * semiMinor;
+      const rx = ex*Math.cos(PLANE_ROT) - ey*Math.sin(PLANE_ROT);
+      const ry = ex*Math.sin(PLANE_ROT) + ey*Math.cos(PLANE_ROT);
+      const angle = Math.atan2(ry, rx);
+      const radius = Math.sqrt(rx*rx + ry*ry);
+      const spec = Math.min(Math.floor(BUCKETS*0.4), Math.floor(Math.pow(Math.random(),2)*BUCKETS*0.42));
+      const P = project(angle, radius);
+      out.push({ angle, radius, z:Math.random(), spec, _px:P.x, _py:P.y, size:(0.4+Math.random()*1.6), sparkle:Math.random()<0.12 });
+    }
+    return out;
+  }
+
+  // dark reddish dust lanes tracing the inner edge of each arm
+  function generateDustLanes(barLen, maxR){
+    const out = [];
+    const turns = 0.92, thetaMax = turns*Math.PI*2;
+    for(let arm=0; arm<2; arm++){
+      const armOffset = arm*Math.PI;
+      const pts = [];
+      for(let i=0;i<=40;i++){
+        const f = i/40;
+        const theta = f*thetaMax;
+        const radius = barLen*0.85 + (maxR - barLen*0.85) * Math.pow(f, 0.82) * 0.94;
+        const angle = theta + armOffset + PLANE_ROT - 0.09;
+        pts.push({ angle, radius });
+      }
+      out.push(pts);
+    }
+    return out;
+  }
+
+  function generateGalaxyData(){
+    const maxR = Math.max(W,H) * 0.40;
+    const barLen = maxR * 0.24;
+    const barWidth = maxR * 0.07;
+    galaxyMaxR = maxR;
+    const base = Math.floor(W*H);
+    stars = [
+      ...generateBandTier(Math.floor(base/150), 0.5, 2.1, 1,    maxR, barLen),
+      ...generateBandTier(Math.floor(base/70),  0.18,0.55,0.55, maxR, barLen),
+      ...generateBandTier(Math.floor(base/38),  0.06,0.2, 0.28, maxR, barLen)
+    ];
+    bar = generateBar(Math.floor(base/260), barLen, barWidth);
+    dustLanes = generateDustLanes(barLen, maxR);
+    core = [];
+    const coreCount = Math.floor(base/650);
+    for(let i=0;i<coreCount;i++){
+      const r = Math.pow(Math.random(), 1.5) * barLen * 0.7;
+      const a = Math.random()*Math.PI*2;
+      const spec = Math.min(Math.floor(BUCKETS*0.38), Math.floor(Math.pow(Math.random(), 1.8) * BUCKETS*0.4));
+      const P = project(a+PLANE_ROT, r);
+      core.push({ angle:a+PLANE_ROT, radius:r, z:Math.random(), spec, _px:P.x, _py:P.y, size:(0.5+Math.random()*1.7) });
+    }
+    buildGrid();
+  }
+
+  // spatial index over all stars (world x/y) so per-frame hover lookups only
+  // touch a handful of nearby cells instead of scanning every star
+  let grid = new Map();
+  let gridCell = 40;
+  function buildGrid(){
+    grid = new Map();
+    gridCell = Math.max(8, galaxyMaxR * 0.045);
+    const put = (s, type)=>{
+      const key = Math.floor(s._px/gridCell) + ',' + Math.floor(s._py/gridCell);
+      let arr = grid.get(key);
+      if(!arr){ arr = []; grid.set(key, arr); }
+      arr.push({ s, type });
+    };
+    for(const s of stars) put(s, 'star');
+    for(const s of core) put(s, 'core');
+    for(const s of bar) put(s, 'bar');
+  }
+  function queryNear(wx, wy, radius){
+    const out = [];
+    const cr = Math.ceil(radius/gridCell);
+    const cx0 = Math.floor(wx/gridCell), cy0 = Math.floor(wy/gridCell);
+    for(let gx=cx0-cr; gx<=cx0+cr; gx++){
+      for(let gy=cy0-cr; gy<=cy0+cr; gy++){
+        const arr = grid.get(gx+','+gy);
+        if(!arr) continue;
+        for(const item of arr){
+          const dx = item.s._px-wx, dy = item.s._py-wy;
+          const d2 = dx*dx+dy*dy;
+          if(d2 < radius*radius) out.push({ s:item.s, type:item.type, d:Math.sqrt(d2) });
+        }
+      }
+    }
+    return out;
+  }
+  function project(angle, radius){
+    return { x: Math.cos(angle)*radius, y: Math.sin(angle)*radius };
+  }
+
+  // ================= static galaxy bitmap (rendered once, not per frame) =================
+  const SUPERSAMPLE = 2.4; // headroom so zooming in still looks crisp
+  let bake = document.createElement('canvas');
+  let bakeCX = 0, bakeCY = 0;
+
+  function bakeGalaxy(){
+    const bw = Math.floor(W * SUPERSAMPLE), bh = Math.floor(H * SUPERSAMPLE);
+    bake = document.createElement('canvas');
+    bake.width = bw; bake.height = bh;
+    bakeCX = bw/2; bakeCY = bh/2;
+    const g = bake.getContext('2d');
+    const S = SUPERSAMPLE;
+
+    // soft elliptical bulge glow — one smooth gradient with many gentle stops
+    // so it fades gradually with no visible hard edge or ring artifacts
+    g.save();
+    g.translate(bakeCX, bakeCY);
+    g.rotate(PLANE_ROT);
+    g.scale(1.5, 1);
+    g.globalCompositeOperation = 'lighter';
+
+    const bulgeR = 130*S;
+    const bulgeGrad = g.createRadialGradient(0,0,0, 0,0, bulgeR);
+    bulgeGrad.addColorStop(0,    'rgba(255,248,225,0.34)');
+    bulgeGrad.addColorStop(0.12, 'rgba(255,238,205,0.24)');
+    bulgeGrad.addColorStop(0.28, 'rgba(255,222,175,0.15)');
+    bulgeGrad.addColorStop(0.5,  'rgba(255,205,150,0.07)');
+    bulgeGrad.addColorStop(0.75, 'rgba(255,195,140,0.025)');
+    bulgeGrad.addColorStop(1,    'rgba(255,195,140,0)');
+    g.fillStyle = bulgeGrad;
+    g.beginPath(); g.arc(0, 0, bulgeR, 0, Math.PI*2); g.fill();
+    g.restore();
+
+    g.globalCompositeOperation = 'lighter';
+    for(const s of core){
+      const P = project(s.angle, s.radius);
+      const x = bakeCX + P.x*S, y = bakeCY + P.y*S;
+      const alpha = 0.28 + s.z*0.22;
+      drawSpriteStar(g, x, y, s.size*1.7*S, s.spec, alpha);
+    }
+    for(const s of bar){
+      const P = project(s.angle, s.radius);
+      const x = bakeCX + P.x*S, y = bakeCY + P.y*S;
+      const alpha = 0.24 + s.z*0.24;
+      drawSpriteStar(g, x, y, s.size*1.7*S, s.spec, alpha);
+      if(s.sparkle) drawSparkle(g, x, y, s.size*S, s.spec, alpha*0.7);
+    }
+    for(const s of stars){
+      const P = project(s.angle, s.radius);
+      const x = bakeCX + P.x*S, y = bakeCY + P.y*S;
+      const alpha = 0.35 + s.z*0.5;
+      drawSpriteStar(g, x, y, s.size*2.1*S, s.spec, alpha);
+      if(s.sparkle && s.z > 0.45) drawSparkle(g, x, y, s.size*S, s.spec, alpha*0.85);
+    }
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  // ================= sparse live starfield behind everything =================
+  let bgStars = [];
+  function initBg(){
+    bgStars = [];
+    const n = Math.floor((W*H)/3200);
+    for(let i=0;i<n;i++){
+      const blinks = Math.random() < 0.55; // some stars never blink
+      bgStars.push({
+        x: Math.random()*W, y: Math.random()*H,
+        r: Math.random()*1.0 + 0.2,
+        baseAlpha: 0.35 + Math.random()*0.4,
+        blinks,
+        active: false,
+        blinkT: 0,
+        blinkDur: 0.4 + Math.random()*0.7,
+        nextAt: blinks ? performance.now()/1000 + Math.random()*8 : Infinity
+      });
+    }
+  }
+
+  function resize(){
+    const prevW = W, prevH = H;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    // ignore trivial size changes (mobile address-bar show/hide etc.) so a
+    // resize doesn't silently reset an in-progress zoom
+    if(prevW && Math.abs(W-prevW) < 40 && Math.abs(H-prevH) < 80) { W = prevW; H = prevH; return; }
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    canvas.style.width = W+'px'; canvas.style.height = H+'px';
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    cx = W/2; cy = H/2;
+    focalX = cx; focalY = cy; targetFocalX = cx; targetFocalY = cy;
+    trailFocalX = cx; trailFocalY = cy;
+    zoom = 1; targetZoom = 1; trailZoom = 1;
+    initBg();
+    generateGalaxyData();
+    bakeGalaxy();
+  }
+
+  // ================= camera: zoom + focal point, eased =================
+  const MAX_ZOOM = 4.2;
+  const ZOOM_STEP = 2.1;
+  let zoom = 1, focalX = 0, focalY = 0;
+  let targetZoom = 1, targetFocalX = 0, targetFocalY = 0;
+  // slower-easing "trail" camera, used to build the motion-blur swath from the real bitmap
+  let trailZoom = 1, trailFocalX = 0, trailFocalY = 0;
+
+  // slow rotation, in the direction the spiral arms wind outward
+  let rotation = 0;
+  const ROTATION_SPEED = (Math.PI*2) / (60 * 60 * 6); // one full turn every ~6 minutes
+
+  // fixed viewing-angle squash (never animated) — applied AFTER the spin, so
+  // the ellipse always stays wide/horizontal; only the pattern inside spins
+  let tiltScaleY = TILT;
+
+  function worldToScreen(wx, wy){
+    const c = Math.cos(rotation), s = Math.sin(rotation);
+    const rvx = wx*c - wy*s, rvy = wx*s + wy*c;
+    const fx = focalX-cx, fy = focalY-cy;
+    const fvx = fx*c - fy*s, fvy = fx*s + fy*c;
+    return { x: cx + zoom*(rvx-fvx), y: cy + zoom*tiltScaleY*(rvy-fvy) };
+  }
+  function screenToWorld(ex, ey){
+    const c = Math.cos(rotation), s = Math.sin(rotation);
+    const fx = focalX-cx, fy = focalY-cy;
+    const fvx = fx*c - fy*s, fvy = fx*s + fy*c;
+    const rvx = fvx + (ex-cx)/zoom, rvy = fvy + (ey-cy)/(zoom*tiltScaleY);
+    return { x: rvx*c + rvy*s, y: -rvx*s + rvy*c };
+  }
+
+  let bursts = [];
+  let pushGroups = [];
+  const PUSH_DURATION = 1300; // ms — out, hold, back
+  const PUSH_RADIUS_FACTOR = 0.16; // fraction of galaxy radius counted as "near" the click
+  const PUSH_MAX_STARS = 320;
+
+  // out -> hold -> back, as a 0..1 displacement multiplier over progress p (0..1)
+  function pushCurve(p){
+    if(p < 0.3){ const t=p/0.3; return t*(2-t); }        // ease-out to full displacement
+    if(p < 0.6){ return 1; }                              // hold in place
+    const t=(p-0.6)/0.4; return 1 - t*t;                  // ease back to original spot
+  }
+
+  function handleClick(ex, ey){
+    const world = screenToWorld(ex, ey);
+
+    if(targetZoom >= MAX_ZOOM - 0.05){
+      targetZoom = 1; targetFocalX = cx; targetFocalY = cy;
+    } else {
+      targetZoom = Math.min(targetZoom * ZOOM_STEP, MAX_ZOOM);
+      targetFocalX = cx + world.x; targetFocalY = cy + world.y;
+    }
+    bursts.push({ x:ex, y:ey, r:0, life:1 });
+
+    // gather the REAL stars already on screen near the click — same stars,
+    // same colors/sizes — no new ones spawned. Uses the spatial grid so it
+    // stays fast even with hundreds of thousands of stars in the galaxy.
+    const radius = galaxyMaxR * PUSH_RADIUS_FACTOR;
+    const found = queryNear(world.x, world.y, radius);
+    found.sort((a,b)=> a.d - b.d);
+    const picked = found.slice(0, PUSH_MAX_STARS);
+
+    pushGroups.push({
+      worldX: world.x, worldY: world.y,
+      start: performance.now(),
+      items: picked.map(f=>({ s:f.s, d0: Math.max(1,f.d), type:f.type }))
+    });
+  }
+  window.addEventListener('pointerdown', (e)=> handleClick(e.clientX, e.clientY));
+  window.addEventListener('click', (e)=> handleClick(e.clientX, e.clientY));
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ================= pointer trail =================
+  let px = 0, py = 0, lastSpawn = 0, trail = [], hasPointer = false;
+  window.addEventListener('pointermove', (e)=>{
+    px = e.clientX; py = e.clientY;
+    hasPointer = true;
+    dot.style.left = px+'px'; dot.style.top = py+'px';
+    const now = performance.now();
+    if(now - lastSpawn > 45){
+      lastSpawn = now;
+      trail.push({
+        x: px, y: py,
+        vx: (Math.random()-0.5)*0.15, vy: (Math.random()-0.5)*0.15,
+        life: 1, size: 0.9 + Math.random()*1.6, big: Math.random() < 0.35,
+        spec: Math.min(BUCKETS-1, Math.floor(Math.pow(Math.random(),1.4)*BUCKETS)),
+      });
+    }
+  });
+
+  let scrollT = 0;
+  window.addEventListener('scroll', ()=>{
+    const max = document.body.scrollHeight - window.innerHeight;
+    scrollT = max > 0 ? window.scrollY/max : 0;
+  }, { passive:true });
+
+  // draws the baked galaxy bitmap at a given camera (zoom, focal, rotation) — ONE drawImage call
+  function drawBake(g, z, fx, fy, alpha, rot){
+    if(alpha <= 0.004) return;
+    const S = SUPERSAMPLE;
+    g.globalAlpha = alpha;
+    g.save();
+    g.translate(cx, cy);
+    g.scale(1, tiltScaleY);
+    g.rotate(rot);
+    g.scale(z / S, z / S);
+    g.translate(-(fx - cx)*S - bakeCX, -(fy - cy)*S - bakeCY);
+    g.drawImage(bake, 0, 0);
+    g.restore();
+    g.globalAlpha = 1;
+  }
+
+  let t = 0;
+  function frame(){
+    t += 0.0035;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(0,0,W,H);
+
+    zoom += (targetZoom - zoom) * 0.09;
+    focalX += (targetFocalX - focalX) * 0.09;
+    focalY += (targetFocalY - focalY) * 0.09;
+    trailZoom += (zoom - trailZoom) * 0.045;
+    trailFocalX += (focalX - trailFocalX) * 0.045;
+    trailFocalY += (focalY - trailFocalY) * 0.045;
+    const warpKick = Math.min(1, Math.abs(zoom - trailZoom) * 3.2);
+    rotation += ROTATION_SPEED;
+
+    const nowSec = performance.now()/1000;
+    for(const s of bgStars){
+      let alpha = s.baseAlpha;
+      if(s.blinks){
+        if(!s.active && nowSec >= s.nextAt){
+          s.active = true; s.blinkT = 0;
+        }
+        if(s.active){
+          s.blinkT += 0.016;
+          const p = Math.min(1, s.blinkT / s.blinkDur);
+          const boost = Math.sin(p * Math.PI); // fade in then out, not a clean loop
+          alpha = s.baseAlpha + boost * 0.7;
+          if(p >= 1){
+            s.active = false;
+            s.nextAt = nowSec + 2 + Math.random()*10; // next blink at a random future time
+          }
+        }
+      }
+      ctx.fillStyle = `rgba(220,224,235,${Math.min(1,alpha)*0.7})`;
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2); ctx.fill();
+    }
+
+    ctx.globalCompositeOperation = 'lighter';
+
+    // motion-blur swath: a few interpolated samples of the SAME bitmap between the
+    // lagging "trail" camera and the current one — cheap (just a handful of image
+    // draws) and it's literally made of the real stars, not synthetic particles.
+    if(warpKick > 0.02){
+      const STEPS = 6;
+      for(let i=0;i<STEPS;i++){
+        const tt = i/(STEPS-1);
+        const iz = lerp(trailZoom, zoom, tt);
+        const ifx = lerp(trailFocalX, focalX, tt);
+        const ify = lerp(trailFocalY, focalY, tt);
+        drawBake(ctx, iz, ifx, ify, warpKick * (0.05 + tt*0.09), rotation);
+      }
+    }
+
+    // the crisp current frame on top
+    drawBake(ctx, zoom, focalX, focalY, 1, rotation);
+
+    // pointer trail — screen space, tracks the literal cursor
+    for(let i=trail.length-1;i>=0;i--){
+      const p = trail[i];
+      p.life -= 0.012;
+      if(p.life <= 0){ trail.splice(i,1); continue; }
+      p.x += p.vx; p.y += p.vy;
+      const alpha = p.life;
+      drawSpriteStar(ctx, p.x, p.y, p.size*2.1, p.spec, alpha);
+      if(p.big) drawSparkle(ctx, p.x, p.y, p.size, p.spec, alpha*0.85);
+    }
+
+    // hover reaction: real stars currently near the cursor brighten and nudge
+    // gently away from it, continuously, as the cursor moves across the galaxy
+    if(hasPointer){
+      const HOVER_RADIUS = galaxyMaxR * 0.09;
+      const worldMouse = screenToWorld(px, py);
+      const nearby = queryNear(worldMouse.x, worldMouse.y, HOVER_RADIUS);
+      const mouseScreen = worldToScreen(worldMouse.x, worldMouse.y);
+      for(const it of nearby){
+        const s = it.s;
+        const influence = 1 - it.d/HOVER_RADIUS; // 1 at cursor, 0 at edge of radius
+        const sp = worldToScreen(s._px, s._py);
+        let dx = sp.x - mouseScreen.x, dy = sp.y - mouseScreen.y;
+        const d = Math.sqrt(dx*dx+dy*dy) || 1;
+        dx /= d; dy /= d;
+        const disp = influence * 16 * zoom * (0.5 + s.z*0.7);
+        const fx = sp.x + dx*disp, fy = sp.y + dy*disp;
+        const baseAlpha = it.type==='core' ? (0.55+s.z*0.35) : it.type==='bar' ? (0.45+s.z*0.4) : (0.35+s.z*0.5);
+        const glowBoost = 1 + influence*0.9;
+        drawSpriteStar(ctx, fx, fy, s.size*2.1*zoom*glowBoost, s.spec, Math.min(1,baseAlpha*glowBoost));
+        if(s.sparkle && influence > 0.3) drawSparkle(ctx, fx, fy, s.size*zoom, s.spec, baseAlpha*influence);
+      }
+    }
+
+    // real, already-on-screen stars near each click: pushed outward, held, then
+    // eased back to their true position — no new stars are created here
+    for(let gi=pushGroups.length-1; gi>=0; gi--){
+      const grp = pushGroups[gi];
+      const elapsed = nowSec*1000 - grp.start;
+      const p = elapsed / PUSH_DURATION;
+      if(p >= 1){ pushGroups.splice(gi,1); continue; }
+      const amt = pushCurve(Math.max(0,p));
+      if(amt <= 0.001) continue;
+
+      const clickScreen = worldToScreen(grp.worldX, grp.worldY);
+
+      for(const it of grp.items){
+        const s = it.s;
+        const sp = worldToScreen(s._px, s._py);
+        let dx = sp.x - clickScreen.x, dy = sp.y - clickScreen.y;
+        const d = Math.sqrt(dx*dx+dy*dy) || 1;
+        dx /= d; dy /= d;
+
+        const falloff = 1 / (1 + it.d0/(galaxyMaxR*0.06));
+        const depthFactor = 0.4 + s.z*0.9;
+        const maxDisp = 34 * zoom; // gentle displacement, not a fast launch
+        const disp = amt * maxDisp * falloff * depthFactor;
+
+        const fx = sp.x + dx*disp, fy = sp.y + dy*disp;
+        const baseAlpha = it.type==='core' ? (0.55+s.z*0.35) : it.type==='bar' ? (0.45+s.z*0.4) : (0.35+s.z*0.5);
+        const glowBoost = 1 + amt*0.5; // stars glow slightly brighter while displaced
+        drawSpriteStar(ctx, fx, fy, s.size*2.1*zoom*glowBoost, s.spec, Math.min(1,baseAlpha*glowBoost));
+        if(s.sparkle) drawSparkle(ctx, fx, fy, s.size*zoom, s.spec, baseAlpha*0.8);
+      }
+    }
+
+    for(let i=bursts.length-1;i>=0;i--){
+      const b = bursts[i];
+      b.r += 6.5; b.life -= 0.028;
+      if(b.life <= 0){ bursts.splice(i,1); continue; }
+      ctx.strokeStyle = `rgba(210,225,255,${b.life*0.5})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.stroke();
+    }
+
+    ctx.globalCompositeOperation = 'source-over';
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
